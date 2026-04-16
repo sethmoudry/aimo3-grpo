@@ -1,0 +1,5 @@
+step,id,correct,wrong,none,avg_correct_tok,avg_wrong_tok,elapsed
+50,dd7f5e,6,1,1,28495,14134,864
+50,424e18,7,1,0,17415,16835,608
+50,a295e9,7,0,1,19553,0,871
+50,26de63,8,0,0,7717,0,476

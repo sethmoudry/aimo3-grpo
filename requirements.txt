@@ -1,0 +1,32 @@
+# Core ML
+torch>=2.4.0
+transformers>=4.51,<4.57
+peft
+accelerate
+safetensors
+datasets
+
+# Inference
+vllm>=0.19.0
+openai
+openai_harmony
+
+# Training kernels
+triton
+liger-kernel
+
+# Tokenizers
+sentencepiece
+protobuf
+tiktoken
+
+# Jupyter sandboxes (code execution during rollout)
+jupyter_client
+ipykernel
+
+# Data
+polars
+
+# HuggingFace download acceleration
+huggingface_hub[hf_xfer]
+hf_transfer
