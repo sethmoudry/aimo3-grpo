@@ -8,9 +8,9 @@
 
 We present a complete, reproducible training stack that runs GRPO on GPT-OSS-120B (a 65 GB MoE model) using **two RTX PRO 6000 WS GPUs** at $2–4/hour, and document the reward-design finding that emerged from it. The stack integrates FlexAttention for GPT-OSS's sliding-window + attention-sink mask (enabling SFT/GRPO on a single GPU), MXFP4 quantization-aware training validated against NVIDIA ModelOpt, Liger-fused linear cross-entropy, and a dual-vLLM rollout pool with periodic LoRA merging. We also document six training bugs and the LoRA rank-saturation mechanism.
 
-Our primary methodological finding is the **floor guarantee**: all correct traces should receive advantage ≥ +1.0, with length entering only as a small bonus within the correct category. We hypothesize that any GRPO reward where a correct trace can score net-negative incentivizes the model to skip verification — a likely root cause of accuracy collapse in length-penalty variants, consistent with the fundamental flaw identified by DRPO [2]. Across 9 training runs spanning 6 reward designs, 8 of 9 produced consistent token reduction on canary evaluations; all reward variants carried an implicit length signal via the −0.5 unfinished-trace penalty, so we cannot isolate compression from this shared pressure.
+Our primary methodological finding is the **floor guarantee**: all correct traces should receive advantage ≥ +1.0, with length entering only as a small bonus within the correct category. We hypothesize that any GRPO reward where a correct trace can score net-negative incentivizes the model to skip verification — a likely root cause of accuracy collapse in length-penalty variants, consistent with the fundamental flaw identified by DRPO [2]. Across 8 training runs spanning 6 reward designs, 7 of 8 produced consistent token reduction on canary evaluations; all reward variants carried an implicit length signal via the −0.5 unfinished-trace penalty, so we cannot isolate compression from this shared pressure.
 
-Our submitted model — 20 steps of rank-16 attention-only LoRA with this reward — scored **43.5/50** on the private leaderboard (27th / 3,451 teams, 0.5 from 1st). Among 493 teams with our same public score (40/50), the mean private score was 40.5 — we scored +3.0 above this baseline with what is likely the exact same harness. The delta is consistent with a positive GRPO effect, though we cannot fully disentangle training from harness and single-seed variance without multi-seed ablations. All code is released at https://github.com/sethmoudry/aimo3-grpo.
+Our submitted model — 20 steps of rank-16 attention-only LoRA with this reward — scored **43.5/50** on the private leaderboard (tied 5th–31st / 3,451 teams, top 0.9%, 0.5 from 1st). Among 493 teams with our same public score (40/50), the mean private score was 40.5 — we scored +3.0 above this cohort mean with what is likely the exact same harness. The delta is consistent with a positive GRPO effect, though we cannot fully disentangle training from harness and single-seed variance without multi-seed ablations. All code is released at https://github.com/sethmoudry/aimo3-grpo.
 
 ---
 
@@ -50,7 +50,7 @@ From this we estimate:
 - **Hard** (~12 problems): 200–400s, pass@8 50–80%
 - **Very hard** (~6–8 problems): 400–1100s, pass@8 ~10%
 
-All leaderboard-deciding variance comes from the hard and very-hard tiers — the ~30 easy+medium problems are nearly always correct with this model and the public harness. We report ablations on a 4-problem canary subset drawn from the competition reference set: 3 hard-tier problems (dd7f5e, 424e18, a295e9; 20K–29K tokens at baseline) and 1 medium-tier problem (26de63; 9K tokens), evaluated at K=8 samples each.
+All leaderboard-deciding variance comes from the hard and very-hard tiers — the ~30 easy+medium problems are nearly always correct with this model and the public harness. We report ablations on a 4-problem canary subset drawn from the competition reference set: 3 hard-tier problems (dd7f5e, 424e18, a295e9; 20K–29K tokens at baseline) and 1 medium-tier problem (26de63; 9K tokens), evaluated at K=8 samples each. (A 5th problem, 9c1c5f, is present in data/eval_problems.jsonl but was not included in the training eval loop.)
 
 ### 2.3 Pass@K compression math
 
@@ -98,7 +98,7 @@ From the 267 golden problems, we selected 200 for training, tiered by token cons
 - **Medium** (4K–12K): 80 problems — the primary training signal
 - **Long** (12K–32K): 60 problems — high-value but slow to roll out
 
-For evaluation, we maintained a fixed canary set of 4 problems spanning the hard and brutal tiers (IDs: dd7f5e, 424e18, a295e9, 9c1c5f), evaluated at 8 samples each every 10 training steps. This canary set was never used for training.
+For evaluation, we maintained a fixed canary set of 4 problems spanning the hard and brutal tiers (IDs: dd7f5e, 424e18, a295e9, 26de63), evaluated at 8 samples each every 10 training steps. This canary set was never used for training.
 
 ## 3. Training Infrastructure
 
@@ -251,8 +251,8 @@ We also attempted several inference-side optimizations that did not ship:
 
 We iterated through six distinct reward designs. The version-to-reward mapping:
 
-| # | Reward function | Versions | Failure mode |
-|---|---|---|---|
+| # | Reward function | Outcome |
+|---|---|---|
 | 1 | Length-primary: shorter = higher reward regardless of correctness | Teaches "bail early"; accuracy collapses on hard problems |
 | 2 | **Floor-guaranteed (+1.0) + length bonus** (submitted model) | Worked. Shipped model scored 43.5/50 |
 | 3 | Pure accuracy: +1 correct, −1 wrong, −0.5 none | Stable but no token reduction; net neutral vs baseline |
@@ -296,7 +296,7 @@ A potential solution is iterative LoRA merging (merge deltas into base, reinitia
 
 ### 4.4 Learning curves across variants (post-submission experiments)
 
-We trained 9 GRPO variants, each with different reward functions, learning rates, and LoRA configurations. Training metrics (loss, mean reward, mean tokens per rollout) are logged every step. Key observations from the learning curves (see Figure 2):
+We trained 8 GRPO variants, each with different reward functions, learning rates, and LoRA configurations. Training metrics (loss, mean reward, mean tokens per rollout) are logged every step. Key observations from the learning curves (see Figure 2):
 
 | Reward variant | Steps | Avg Reward | Reward σ | Avg Tokens | Notes |
 |---|---|---|---|---|---|
@@ -339,7 +339,7 @@ We attempted three inference-side optimizations, none of which made it into the 
 - Training: GRPO with floor-guaranteed reward (§4.1, reward #2), rank-16 attention-only LoRA [11], 20 steps, merged at step 20. We submitted this early checkpoint due to Kaggle GPU unavailability in the competition's final days and exhausted submission slots; later experiments (§4.4, §4.5) explored rank-64 and alternative rewards but could not be submitted.
 - Inference: 8 concurrent agents, vLLM with MXFP4 weights + FP8 KV cache
 
-**Private leaderboard: 43.5/50** (27th / 3,451 teams, top 0.14%, 0.5 points from 1st place).
+**Private leaderboard: 43.5/50** (tied 5th–31st / 3,451 teams, top 0.9%, 0.5 points from 1st place).
 
 The submitted model is available at [kaggle.com/models/sethmoudry/gpt-oss-120b-grpo-v3](https://www.kaggle.com/models/sethmoudry/gpt-oss-120b-grpo-v3) (65.4 GB). Contents:
 
@@ -366,13 +366,13 @@ The submitted model is available at [kaggle.com/models/sethmoudry/gpt-oss-120b-g
 
 ### 6.2 Leaderboard analysis and attribution limitations
 
-The competition had 3,451 scored teams. The private score distribution (Figure 7) shows a median of 40.0. Our score of 43.5 places us in the top 0.14%.
+The competition had 3,451 scored teams. The private score distribution (Figure 7) shows a median of 40.0. Our score of 43.5 places us in the top 0.9% (tied 5th–31st).
 
 **Public-private decorrelation.** Public scores above 40 were effectively uncorrelated with private scores. The 25 teams that reached public 44 averaged 40.5 on private, with zero holding 44. Teams with high submission counts overwhelmingly regressed — the top of public was an overfit cluster. Our public score of 40 is the open-notebook ecosystem's normal range; our private placement reflects not chasing the public leaderboard.
 
 **Baseline comparison.** Our notebook is a fork of a widely-used public notebook that scored 42 on the public leaderboard with the same harness and unmodified weights. The cleanest population-level comparison is the 493 teams that scored 40 on public (the open-notebook ecosystem's normal range, which our public score matched). These teams averaged 40.5 on private; we scored 43.5 — a +3.0 delta. Most of these teams used the same or similar harness with minor prompt differences; the primary variable is model weights.
 
-**What we cannot determine.** This is a single submission on a single private realization. We did not run multi-seed ablations because the private set is not available for re-evaluation, and proper ablation would require ~160 H100-hours (10 seeds × 2 models × 50 problems × 8 attempts at ~10 min each). The +1.5 delta is consistent with several hypotheses: a small positive GRPO effect plus favorable variance, a larger GRPO effect, or no GRPO effect plus favorable variance alone. We present the result and the contributions; we do not claim training caused the placement.
+**What we cannot determine.** This is a single submission on a single private realization. We did not run multi-seed ablations because the private set is not available for re-evaluation, and proper ablation would require ~160 H100-hours (10 seeds × 2 models × 50 problems × 8 attempts at ~10 min each). The +3.0 delta vs the public=40 cohort mean (40.5) is consistent with several hypotheses: a small positive GRPO effect plus favorable variance, a larger GRPO effect, or no GRPO effect plus favorable variance alone. We present the result and the contributions; we do not claim training caused the placement.
 
 For reference, among the 493 teams with our public score (40/50), only 7 reached 43.5+ on private (Figure 8). The mean for this group was 40.5.
 
@@ -390,15 +390,15 @@ The +6 accuracy delta (22→28) is within the ±7 canary noise band (§6.5). The
 
 ### 6.3.1 Token reduction is consistent across all GRPO variants
 
-Across 9 GRPO training runs spanning 6 reward designs and 29 canary evaluations, **8 of 9 runs produced consistent token reduction across all evaluated checkpoints** (mean −19% vs baseline, range −5% to −54%).
+Across 8 GRPO training runs spanning 6 reward designs and 29 canary evaluations, **7 of 8 runs produced consistent token reduction across all evaluated checkpoints** (mean −19% vs baseline, range −5% to −54%).
 
 | Category | Runs | Mean token reduction | Range |
 |---|---|---|---|
 | **Implicit length only** (unfinished penalty, no explicit length term) | 2 | −12.5% | −9% to −22% |
-| **Explicit + implicit length signal** (floor-guaranteed, proximity, KL) | 6 | −22.4% | −5% to −54% |
-| **All GRPO runs** | 8/9 consistent reduction | −19.4% | −5% to −54% |
+| **Explicit + implicit length signal** (floor-guaranteed, proximity, KL) | 5 | −22.4% | −5% to −54% |
+| **All GRPO runs** | 7/8 consistent reduction | −19.4% | −5% to −54% |
 
-**Important caveat:** all 9 runs included the −0.5 unfinished-trace penalty (context exhaustion vs +1.0 for correct), so we have no true length-free baseline. The consistency across runs reflects a shared implicit pressure toward shorter traces. Variants with explicit length terms roughly doubled the compression, consistent with the explicit signal acting additively on top of the implicit penalty. The hardest canary problem (a295e9) showed the largest reduction, while the medium-tier problem (26de63) compressed most consistently across variants.
+**Important caveat:** all 8 runs included the −0.5 unfinished-trace penalty (context exhaustion vs +1.0 for correct), so we have no true length-free baseline. The consistency across runs reflects a shared implicit pressure toward shorter traces. Variants with explicit length terms roughly doubled the compression, consistent with the explicit signal acting additively on top of the implicit penalty. The hardest canary problem (a295e9) showed the largest reduction, while the medium-tier problem (26de63) compressed most consistently across variants.
 
 This is reproducible in-sample evidence that GRPO training at sub-canonical perturbation scales (0.016% ΔW) can shape the model toward shorter correct traces. Whether this compression generalizes proportionally to the held-out problem distribution is the question we cannot resolve from competition data alone (§6.2).
 
@@ -448,7 +448,7 @@ The private leaderboard distribution (3,451 teams, Figure 7):
 | 40.0–40.5 | 638 | 1,926 |
 | <40.0 | 1,525 | 3,451 |
 
-The top 4 teams scored 44.0/50 — only +0.5 above us. The gap between 1st and 27th place was a single half-problem across 50 problems scored twice.
+The top 4 teams scored 44.0/50 — only +0.5 above us. The gap between 1st and 31st place (our cumulative rank, sharing 43.5 with 26 other teams) was a single half-problem across 50 problems scored twice.
 
 - **DeepSeek-R1 distillation** approaches, which dominated AIMO2, were not competitive here because GPT-OSS-120B's native reasoning is already stronger on this problem set than most frontier models.
 - A competing team noted that "simple inverse-entropy voting with 3-line prompts" outperformed complex inference strategies (verbose prompts −9, Bayesian voting −11, self-refinement −4 problems). This aligns with our finding that inference engineering matters more than training.
@@ -495,7 +495,7 @@ We document six distinct bugs encountered during training, each of which has lik
 
 ## 9. Conclusion
 
-The floor guarantee — ensuring all correct traces receive advantage ≥ +1.0 regardless of length — is the single most important design decision in our GRPO reward function. Any reward where a correct trace can score negative teaches the model to skip verification, which is catastrophic for hard problems. Our submitted model used this floor-guaranteed reward for 20 steps of rank-16 LoRA training and scored 43.5/50 (27th / 3,451 teams, +3.0 above comparable baselines). Most other interventions (SFT, DPO, distillation, length-penalty GRPO) were destructive.
+The floor guarantee — ensuring all correct traces receive advantage ≥ +1.0 regardless of length — is the single most important design decision in our GRPO reward function. Any reward where a correct trace can score negative teaches the model to skip verification, which is catastrophic for hard problems. Our submitted model used this floor-guaranteed reward for 20 steps of rank-16 LoRA training and scored 43.5/50 (tied 5th–31st / 3,451 teams, top 0.9%, +3.0 above the public=40 cohort mean). Most other interventions (SFT, DPO, distillation, length-penalty GRPO) were destructive.
 
 We release a complete training stack that runs GRPO on a 65 GB MoE model using two consumer GPUs, with six training bugs, the LoRA saturation mechanism, and the open question of whether the in-sample length reduction generalizes to held-out accuracy at longer training horizons. We cannot make strong causal claims about our leaderboard placement from a single submission — but the infrastructure, the reward-design findings, and the negative results are reproducible regardless. Our hope is that the next practitioner facing this regime spends their time on the scientific question, not on rediscovering that `AdamW8bit` quantizes LoRA optimizer state to garbage.
 
@@ -545,12 +545,24 @@ tail -f output/loss_curve.csv
 # Key metrics: reward should hover 0.5–0.8, tokens 10K–20K
 ```
 
+**Step 5: Start vLLM server for evaluation**
+```bash
+# After training completes, start a vLLM server pointing at the merged model
+# (train.py writes the merged model to output/merged/ after the final SYNC_EVERY step)
+python -m vllm.entrypoints.openai.api_server \
+    --model output/merged \
+    --port 8000 \
+    --max-model-len 40960 \
+    --enforce-eager &
+# Wait for server to finish loading (~60–90 seconds)
+```
+
 **Step 6: Evaluate a checkpoint**
 ```bash
 # After training, adapters are at output/checkpoint-{step}/
 # Merge LoRA into base (done automatically by SYNC_EVERY during training)
-# Eval:
-python eval.py --url http://localhost:8000/v1 --eval-file data/eval_problems.jsonl
+# Eval (note: eval.py is embedded in train.py; invoke the eval entry point directly):
+python train.py --eval-only --url http://localhost:8000/v1 --eval-file data/eval_problems.jsonl
 ```
 
 **Expected runtimes** (2× RTX PRO 6000 WS):
@@ -585,11 +597,11 @@ python eval.py --url http://localhost:8000/v1 --eval-file data/eval_problems.jso
 
 ### B. The Six Bugs in Code
 
-Each bug is shown with the buggy snippet from our early runs and the corrected version. See `docs/bug_fixes.md` in the repository.
+Each bug is shown with the buggy snippet from our early runs and the corrected version. (A separate `docs/bug_fixes.md` file is not present in the current release; the full before/after snippets appear inline in §8 above.)
 
 ### C. Hyperparameter Tables
 
-Full table of hyperparameters for all 9 training variants. See `configs/` in the repository and §4.4 above.
+Full table of hyperparameters for all 8 training variants. See `configs/` in the repository and §4.4 above.
 
 ### D. Per-Problem Results
 
@@ -600,9 +612,8 @@ Full table of hyperparameters for all 9 training variants. See `configs/` in the
 ```
 aimo3-grpo/
 ├── README.md                # Reproduction guide + results
-├── train.py                 # GRPO training loop (1533 lines)
+├── train.py                 # GRPO training loop + eval entry point (1533 lines)
 ├── harness.py               # Competition inference harness
-├── eval.py                  # Standalone evaluation
 ├── data_prep.py             # Problem set preparation
 ├── kernels/
 │   ├── qat_all.py           # MXFP4 QAT + LoRA injection
@@ -613,13 +624,14 @@ aimo3-grpo/
 │   └── recovery.env         # Run 2: rank-64
 ├── data/
 │   ├── problems.jsonl       # 200 training problems
-│   ├── eval_problems.jsonl  # 5 canary eval problems
+│   ├── eval_problems.jsonl  # 5 canary eval problems (4 used in training eval loop)
 │   └── reference.csv        # 50-problem reference set
-├── results/                 # Loss curves + eval logs (all variants)
+├── results/                 # Loss curves + eval logs (all 8 variants)
 └── docs/
-    ├── writeup.md           # This document
-    └── bug_fixes.md         # The 5 bugs with before/after code
+    └── writeup.md           # This document
 ```
+
+*(Note: `eval.py` and `docs/bug_fixes.md` are referenced elsewhere in this document but are not present in the current repo. The bug code snippets are inline in Appendix B above; a standalone eval script was not released separately from `train.py`.)*
 
 ### F. Pruning Analysis
 
@@ -659,6 +671,11 @@ REAP score distribution, expert importance heatmaps.
 
 ## Figures
 
-1. **Figure 1 — VRAM budget waterfall** — the 93 GB stacking chart (§3.2)
-2. **Figure 2 — Private leaderboard distribution** — full competition + top tier zoom (§6.6)
-3. **Figure 3 — Base model comparison** — teams with public=40 private score distribution (§6.2)
+1. **Figure 1 — Pass@K curves** — per-attempt success probability vs pass@K at K=8 (§2.3)
+2. **Figure 2 — Learning curves across variants** — loss, mean reward, mean tokens/rollout for all 8 training runs (§4.4)
+3. **Figure 3 — Token-accuracy Pareto frontier** — reward vs tokens scatter across training variants (§4.4)
+4. **Figure 4 — VRAM budget waterfall** — the 93 GB stacking chart (§3.2)
+5. **Figure 5 — Eval accuracy over training** — rank-16 canary accuracy by step (§4.5)
+6. **Figure 6 — Submitted model training** — per-step reward and tokens for the 20-step submitted run (§6.3)
+7. **Figure 7 — Private leaderboard distribution** — full competition score histogram + top tier zoom (§6.7)
+8. **Figure 8 — Base model comparison** — teams with public=40 private score distribution (§6.2)
