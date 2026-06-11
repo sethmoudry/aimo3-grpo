@@ -10,7 +10,7 @@ We present a complete, reproducible training stack that runs GRPO on GPT-OSS-120
 
 Our primary methodological finding is the **floor guarantee**: all correct traces should receive advantage ≥ +1.0, with length entering only as a small bonus within the correct category. We hypothesize that any GRPO reward where a correct trace can score net-negative incentivizes the model to skip verification — a likely root cause of accuracy collapse in length-penalty variants, consistent with the fundamental flaw identified by DRPO [2]. Across 8 training runs spanning 6 reward designs, 7 of 8 produced consistent token reduction on canary evaluations; all reward variants carried an implicit length signal via the −0.5 unfinished-trace penalty, so we cannot isolate compression from this shared pressure.
 
-Our submitted model — 20 steps of rank-16 attention-only LoRA with this reward — scored **43.5/50** on the private leaderboard (tied 5th–31st / 3,451 teams, top 0.9%, 0.5 from 1st). Among 493 teams with our same public score (40/50), the mean private score was 40.5 — we scored +3.0 above this cohort mean with what is likely the exact same harness. The delta is consistent with a positive GRPO effect, though we cannot fully disentangle training from harness and single-seed variance without multi-seed ablations. All code is released at https://github.com/sethmoudry/aimo3-grpo.
+Our submitted model — 20 steps of rank-16 attention-only LoRA with this reward — scored **43.5/50** on the private leaderboard (26th / 3,451 teams, top 0.8%, 0.5 from 1st). Among 493 teams with our same public score (40/50), the mean private score was 40.5 — we scored +3.0 above this cohort mean with what is likely the exact same harness. The delta is consistent with a positive GRPO effect, though we cannot fully disentangle training from harness and single-seed variance without multi-seed ablations. All code is released at https://github.com/sethmoudry/aimo3-grpo.
 
 ---
 
@@ -339,7 +339,7 @@ We attempted three inference-side optimizations, none of which made it into the 
 - Training: GRPO with floor-guaranteed reward (§4.1, reward #2), rank-16 attention-only LoRA [11], 20 steps, merged at step 20. We submitted this early checkpoint due to Kaggle GPU unavailability in the competition's final days and exhausted submission slots; later experiments (§4.4, §4.5) explored rank-64 and alternative rewards but could not be submitted.
 - Inference: 8 concurrent agents, vLLM with MXFP4 weights + FP8 KV cache
 
-**Private leaderboard: 43.5/50** (tied 5th–31st / 3,451 teams, top 0.9%, 0.5 points from 1st place).
+**Private leaderboard: 43.5/50** (26th / 3,451 teams, top 0.8%, 0.5 points from 1st place).
 
 The submitted model is available at [kaggle.com/models/sethmoudry/gpt-oss-120b-grpo-v3](https://www.kaggle.com/models/sethmoudry/gpt-oss-120b-grpo-v3) (65.4 GB). Contents:
 
@@ -366,7 +366,7 @@ The submitted model is available at [kaggle.com/models/sethmoudry/gpt-oss-120b-g
 
 ### 6.2 Leaderboard analysis and attribution limitations
 
-The competition had 3,451 scored teams. The private score distribution (Figure 7) shows a median of 40.0. Our score of 43.5 places us in the top 0.9% (tied 5th–31st).
+The competition had 3,451 scored teams. The private score distribution (Figure 7) shows a median of 40.0. Our score of 43.5 places us at 26th (top 0.8%; 43.5 was shared with 26 other teams, ranked 5th–31st).
 
 **Public-private decorrelation.** Public scores above 40 were effectively uncorrelated with private scores. The 25 teams that reached public 44 averaged 40.5 on private, with zero holding 44. Teams with high submission counts overwhelmingly regressed — the top of public was an overfit cluster. Our public score of 40 is the open-notebook ecosystem's normal range; our private placement reflects not chasing the public leaderboard.
 
@@ -448,7 +448,7 @@ The private leaderboard distribution (3,451 teams, Figure 7):
 | 40.0–40.5 | 638 | 1,926 |
 | <40.0 | 1,525 | 3,451 |
 
-The top 4 teams scored 44.0/50 — only +0.5 above us. The gap between 1st and 31st place (our cumulative rank, sharing 43.5 with 26 other teams) was a single half-problem across 50 problems scored twice.
+The top 4 teams scored 44.0/50 — only +0.5 above us. The gap between 1st and 26th place (our assigned rank within the 27-team 43.5 tie group) was a single half-problem across 50 problems scored twice.
 
 - **DeepSeek-R1 distillation** approaches, which dominated AIMO2, were not competitive here because GPT-OSS-120B's native reasoning is already stronger on this problem set than most frontier models.
 - A competing team noted that "simple inverse-entropy voting with 3-line prompts" outperformed complex inference strategies (verbose prompts −9, Bayesian voting −11, self-refinement −4 problems). This aligns with our finding that inference engineering matters more than training.
@@ -495,7 +495,7 @@ We document six distinct bugs encountered during training, each of which has lik
 
 ## 9. Conclusion
 
-The floor guarantee — ensuring all correct traces receive advantage ≥ +1.0 regardless of length — is the single most important design decision in our GRPO reward function. Any reward where a correct trace can score negative teaches the model to skip verification, which is catastrophic for hard problems. Our submitted model used this floor-guaranteed reward for 20 steps of rank-16 LoRA training and scored 43.5/50 (tied 5th–31st / 3,451 teams, top 0.9%, +3.0 above the public=40 cohort mean). Most other interventions (SFT, DPO, distillation, length-penalty GRPO) were destructive.
+The floor guarantee — ensuring all correct traces receive advantage ≥ +1.0 regardless of length — is the single most important design decision in our GRPO reward function. Any reward where a correct trace can score negative teaches the model to skip verification, which is catastrophic for hard problems. Our submitted model used this floor-guaranteed reward for 20 steps of rank-16 LoRA training and scored 43.5/50 (26th / 3,451 teams, top 0.8%, +3.0 above the public=40 cohort mean). Most other interventions (SFT, DPO, distillation, length-penalty GRPO) were destructive.
 
 We release a complete training stack that runs GRPO on a 65 GB MoE model using two consumer GPUs, with six training bugs, the LoRA saturation mechanism, and the open question of whether the in-sample length reduction generalizes to held-out accuracy at longer training horizons. We cannot make strong causal claims about our leaderboard placement from a single submission — but the infrastructure, the reward-design findings, and the negative results are reproducible regardless. Our hope is that the next practitioner facing this regime spends their time on the scientific question, not on rediscovering that `AdamW8bit` quantizes LoRA optimizer state to garbage.
 
