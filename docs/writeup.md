@@ -10,7 +10,7 @@ We present a complete, reproducible training stack that runs GRPO on GPT-OSS-120
 
 Our primary methodological finding is the **floor guarantee**: all correct traces should receive advantage ≥ +1.0, with length entering only as a small bonus within the correct category. We hypothesize that any GRPO reward where a correct trace can score net-negative incentivizes the model to skip verification — a likely root cause of accuracy collapse in length-penalty variants, consistent with the fundamental flaw identified by DRPO [2]. Across 8 training runs spanning 6 reward designs, 7 of 8 produced consistent token reduction on canary evaluations; all reward variants carried an implicit length signal via the −0.5 unfinished-trace penalty, so we cannot isolate compression from this shared pressure.
 
-Our submitted model — 20 steps of rank-16 attention-only LoRA with this reward — scored **43.5/50** on the private leaderboard (26th / 3,451 teams, top 0.8%, 0.5 from 1st). Among 493 teams with our same public score (40/50), the mean private score was 40.5 — we scored +3.0 above this cohort mean with what is likely the exact same harness. The delta is consistent with a positive GRPO effect, though we cannot fully disentangle training from harness and single-seed variance without multi-seed ablations. All code is released at https://github.com/sethmoudry/aimo3-grpo.
+Our submitted model — 20 steps of rank-16 attention-only LoRA with this reward — scored **43.5/50** on the private leaderboard (26th / 4,138 total teams, top 0.63%, solo; 26th / 3,451 scored teams after post-competition disqualifications, 0.5 from 1st). Among 493 teams with our same public score (40/50), the mean private score was 40.5 — we scored +3.0 above this cohort mean with what is likely the exact same harness. The delta is consistent with a positive GRPO effect, though we cannot fully disentangle training from harness and single-seed variance without multi-seed ablations. All code is released at https://github.com/sethmoudry/aimo3-grpo.
 
 ---
 
@@ -152,7 +152,7 @@ The base model ships in MXFP4 (4-bit microscaled floating point) for expert weig
 Our implementation:
 
 - **Freeze experts entirely** — `requires_grad_(False)` on both expert weights and any LoRA parameters attached to them (Bug #1)
-- **Replace `index_add_` with `scatter_add`** in expert routing to avoid nondeterministic gradient recomputation (Bug #2)
+- **Safe gradient checkpointing with `index_add_` expert routing** — accumulate routed expert outputs via `next_states.index_add_(0, gather_indices, ...)` into a freshly allocated `torch.zeros_like(hidden_states)` (`kernels/qat_all.py`) paired with non-reentrant checkpointing (`use_reentrant=False` in `train.py`) and frozen expert LoRAs (Bug #2)
 - **Wrap attention projections with LoRA** [11] via PEFT, targeting `q_proj, k_proj, v_proj, o_proj`
 
 We explicitly skip fake-quantization on the forward pass during training when `skip_fake_quant=True` is set, since the LoRA is learning in fp16 space and will be merged into the MXFP4 base at sync time.
@@ -211,7 +211,7 @@ Key design decisions:
 - **Asymmetric model placement**: training GPU holds base + LoRA, vLLM GPUs hold base + merged-LoRA weights. Rollouts are technically off-policy for the steps between merges (up to 10 steps), but at our perturbation scale (0.016% ΔW) the policy drift per step is negligible — the rollout distribution is close enough to on-policy that GRPO advantages remain valid.
 - **LoRA merge for inference**: after training, the LoRA is merged into fresh copies of the base-model shards on CPU for vLLM serving.
 - **Continuous rollout**: workers pull samples from a shared queue and push results to a shared result queue. The trainer does not wait for rollout batches to complete — it consumes whatever is available, maintaining throughput during the long tail of brutal-tier problems.
-- **Bucketed padding**: sequences are padded to one of {4K, 8K, 16K, 32K, 40K}, limiting Triton autotune to five kernel shapes rather than one per unique length. Saves ~30% compilation time over the course of training.
+- **Bucketed padding**: sequences are padded to fixed bucket boundaries (`{4K, 8K, 16K, 32K, 49K, 52K}`, capped at `40K` in the shipped `.env` configs), limiting Triton autotune to a handful of kernel shapes rather than one per unique length. Saves ~30% compilation time over the course of training.
 
 ### 3.7 LoRA merge for vLLM inference
 
@@ -339,34 +339,13 @@ We attempted three inference-side optimizations, none of which made it into the 
 - Training: GRPO with floor-guaranteed reward (§4.1, reward #2), rank-16 attention-only LoRA [11], 20 steps, merged at step 20. We submitted this early checkpoint due to Kaggle GPU unavailability in the competition's final days and exhausted submission slots; later experiments (§4.4, §4.5) explored rank-64 and alternative rewards but could not be submitted.
 - Inference: 8 concurrent agents, vLLM with MXFP4 weights + FP8 KV cache
 
-**Private leaderboard: 43.5/50** (26th / 3,451 teams, top 0.8%, 0.5 points from 1st place).
+**Private leaderboard: 43.5/50** (26th / 4,138 total teams, top 0.63%, solo; 26th / 3,451 scored teams after post-competition disqualifications, 0.5 points from 1st place).
 
-The submitted model is available at [kaggle.com/models/sethmoudry/gpt-oss-120b-grpo-v3](https://www.kaggle.com/models/sethmoudry/gpt-oss-120b-grpo-v3) (65.4 GB). Contents:
-
-```
-├── merged_model/              # GPT-OSS-120B with LoRA merged into MXFP4 weights
-│   └── model-0000{0-14}-of-00014.safetensors
-├── adapters/
-│   ├── adapter_step_0010/     # LoRA checkpoint at step 10
-│   └── adapter_step_0020/     # LoRA checkpoint at step 20
-├── scripts/
-│   ├── grpo_train.py          # Training script used for this run
-│   ├── aimo3_final_submission.py  # Competition harness
-│   ├── qat_all.py             # MXFP4 QAT kernels
-│   ├── mxfp4_triton.py        # Triton dequantization
-│   └── flex_attention_gptoss.py   # FlexAttention with sink tokens
-├── data/
-│   ├── grpo_golden.jsonl      # Training problems (goldilocks-filtered)
-│   └── reference.csv          # 50-problem competition reference set
-├── eval_log.csv               # Step-10 canary evaluation (28/32)
-└── loss_curve.csv             # Per-step reward and token counts
-```
-
-*Note: The Kaggle model variation is named "step90" — this is an artifact from a prior upload that included adapters from a longer run. The submitted model's merged weights correspond to step 20 of training (the final merge point). The eval_log.csv and loss_curve.csv reflect the actual 20-step training run.*
+**Model artifact availability:** The 65.4 GB merged weights previously uploaded to Kaggle (`gpt-oss-120b-grpo-v3`, corresponding to the step-20 merge of the rank-16 attention-only LoRA into unpruned 128-expert `openai/gpt-oss-120b`) were removed after the competition to free Kaggle storage quota. All training and inference code (`train.py`, `harness.py`, `kernels/`), hyperparameters (`configs/`), goldilocks-filtered training data (`data/`), and training/canary evaluation logs (`results/`) are published in this repository so the full stack can be reproduced directly from the public `openai/gpt-oss-120b` base weights.
 
 ### 6.2 Leaderboard analysis and attribution limitations
 
-The competition had 3,451 scored teams. The private score distribution (Figure 7) shows a median of 40.0. Our score of 43.5 places us at 26th (top 0.8%; 43.5 was shared with 26 other teams, ranked 5th–31st).
+The competition had 4,138 total teams and 3,451 scored teams on the final private leaderboard (after post-competition disqualifications). The private score distribution (Figure 7) shows a median of 40.0. Our score of 43.5 places us at 26th (top 0.63% of all 4,138 teams; top 0.75% of 3,451 scored teams; 43.5 was shared with 26 other teams, ranked 5th–31st).
 
 **Public-private decorrelation.** Public scores above 40 were effectively uncorrelated with private scores. The 25 teams that reached public 44 averaged 40.5 on private, with zero holding 44. Teams with high submission counts overwhelmingly regressed — the top of public was an overfit cluster. Our public score of 40 is the open-notebook ecosystem's normal range; our private placement reflects not chasing the public leaderboard.
 
@@ -435,7 +414,7 @@ The in-sample length reduction was reproducible; whether it translates to held-o
 
 ### 6.7 Comparison with state of the art
 
-The private leaderboard distribution (3,451 teams, Figure 7):
+The private leaderboard distribution (3,451 scored teams out of 4,138 total, Figure 7):
 
 | Score | Teams | Cumulative |
 |---|---|---|
@@ -483,19 +462,22 @@ No participant in this competition can make clean causal claims about training i
 
 ## 8. Bug Taxonomy
 
-We document six distinct bugs encountered during training, each of which has likely tripped other practitioners. Full before-and-after code snippets appear in Appendix B.
+We document six distinct bugs encountered during training, each of which has likely tripped other practitioners. Concise before-and-after code snippets grounded in `train.py` and `kernels/qat_all.py` appear in Appendix B.
 
-**Bug #1 — Phantom expert gradients.** When training attention-only LoRA on the MXFP4-quantized model, expert LoRA parameters with `requires_grad=True` caused gradients to flow through the fake-quantization straight-through estimator even when `EXPERT_LR=0`. The computational graph at training time did not match the inference graph, and attention gradients became corrupted. Fix: explicitly `requires_grad_(False)` on all expert LoRA parameters when they are frozen. *Impact: 10/10 → 6/10 regression eliminated.*
+**Bug #1 — Phantom expert gradients.** When training attention-only LoRA on the MXFP4-quantized model, expert LoRA parameters with `requires_grad=True` caused gradients to flow through the fake-quantization straight-through estimator even when `EXPERT_LR=0`. The computational graph at training time did not match the inference graph, and attention gradients became corrupted. Fix: explicitly `requires_grad_(False)` on all `qat_*` expert LoRA parameters when they are frozen (`train.py`). *Impact: 10/10 → 6/10 regression eliminated.*
 
-**Bugs #2–4** (details in Appendix B): nondeterministic gradient checkpointing from `index_add_` (fix: `scatter_add`); AdamW default `weight_decay=0.1` suppressing LoRA B-norms (fix: `weight_decay=0`); `bitsandbytes.AdamW8bit` quantization error on small LoRA parameters (fix: full-precision AdamW).
+**Bugs #2–4** (code snippets in Appendix B):
+- **Bug #2 — Gradient checkpointing & `index_add_` in MoE expert routing:** CUDA `index_add_` uses non-deterministic atomic adds and in-place mutation breaks autograd if applied to shared buffers under reentrant gradient checkpointing. In the released stack, we pair non-reentrant checkpointing (`use_reentrant=False` in `train.py`) with accumulating `next_states.index_add_(0, gather_indices, dn_out.to(hidden_states.dtype))` into a freshly allocated `next_states = torch.zeros_like(hidden_states)` (`kernels/qat_all.py`) and frozen expert LoRAs (noting that bitwise determinism would require a deterministic scatter/gather reduction if training experts directly).
+- **Bug #3 — LoRA weight decay:** default AdamW weight decay (`0.1` in HF Trainer / `0.01` in PyTorch) suppresses small LoRA `B`-matrix norms (fix: explicit `weight_decay=0.0`).
+- **Bug #4 — 8-bit optimizer quantization error:** `bitsandbytes.AdamW8bit` quantizes small LoRA momentum/variance states to noise (fix: full-precision FP32 `torch.optim.AdamW`, which uses only ~1.2 GB at rank 64).
 
 **Bug #5 — SFT degrades accuracy.** Supervised fine-tuning on gold reasoning traces — even high-quality traces from stronger models — reduced accuracy in 3 of 3 experiments. Our hypothesis: the model's native reasoning strategy is a local optimum of RL training; token-level cross-entropy pushes the model toward a different strategy that may score lower on the actual metric.
 
-**Bug #6 — "Shortest correct trace" advantage selection.** Our diverse advantage computation selected the shortest correct trace as the exemplar, giving it the highest advantage weight. But the shortest correct traces are often short because they *skipped verification and got lucky* — they guessed correctly without confirming. Training on these teaches "skip verification" globally, which is catastrophic on hard problems where verification is the only path to correctness. Problem dd7f5e expanded +87% in tokens at the step-90 full eval — the model had learned to guess, fail, backtrack, and retry rather than verify incrementally. Fix: use mean correct-trace length as the baseline, not minimum. *This bug is more insidious than all five above because it produces a plausible-looking improvement on easy problems while silently destroying hard-problem performance.*
+**Bug #6 — "Shortest correct trace" advantage selection.** Our early diverse-selection and advantage logic favored the shortest correct trace as the exemplar, giving it the highest advantage weight. But the shortest correct traces are often short because they *skipped verification and got lucky* — they guessed correctly without confirming. Training on these teaches "skip verification" globally, which is catastrophic on hard problems where verification is the only path to correctness. Problem dd7f5e expanded +87% in tokens at the step-90 full eval — the model had learned to guess, fail, backtrack, and retry rather than verify incrementally. Fix: use mean correct-trace length as the baseline, not minimum, paired with the `+1.0` floor guarantee. *This bug is more insidious than all five above because it produces a plausible-looking improvement on easy problems while silently destroying hard-problem performance.*
 
 ## 9. Conclusion
 
-The floor guarantee — ensuring all correct traces receive advantage ≥ +1.0 regardless of length — is the single most important design decision in our GRPO reward function. Any reward where a correct trace can score negative teaches the model to skip verification, which is catastrophic for hard problems. Our submitted model used this floor-guaranteed reward for 20 steps of rank-16 LoRA training and scored 43.5/50 (26th / 3,451 teams, top 0.8%, +3.0 above the public=40 cohort mean). Most other interventions (SFT, DPO, distillation, length-penalty GRPO) were destructive.
+The floor guarantee — ensuring all correct traces receive advantage ≥ +1.0 regardless of length — is the single most important design decision in our GRPO reward function. Any reward where a correct trace can score negative teaches the model to skip verification, which is catastrophic for hard problems. Our submitted model used this floor-guaranteed reward for 20 steps of rank-16 LoRA training and scored 43.5/50 (26th / 4,138 total teams, top 0.63%, solo; 26th / 3,451 scored teams, +3.0 above the public=40 cohort mean). Most other interventions (SFT, DPO, distillation, length-penalty GRPO) were destructive.
 
 We release a complete training stack that runs GRPO on a 65 GB MoE model using two consumer GPUs, with six training bugs, the LoRA saturation mechanism, and the open question of whether the in-sample length reduction generalizes to held-out accuracy at longer training horizons. We cannot make strong causal claims about our leaderboard placement from a single submission — but the infrastructure, the reward-design findings, and the negative results are reproducible regardless. Our hope is that the next practitioner facing this regime spends their time on the scientific question, not on rediscovering that `AdamW8bit` quantizes LoRA optimizer state to garbage.
 
@@ -505,7 +487,7 @@ We release a complete training stack that runs GRPO on a 65 GB MoE model using t
 
 ### A. Full Reproducibility Recipe
 
-**Hardware:** 2× GPUs with ≥80 GB VRAM each. We used RTX PRO 6000 WS (96 GB) at ~$2/hr on vast.ai. 400 GB disk minimum.
+**Hardware:** 2× GPUs with ≥80 GB VRAM each. We used RTX PRO 6000 WS (96 GB) at ~$2–4/hr on vast.ai. 400 GB disk minimum.
 
 **Step 1: Install dependencies**
 ```bash
@@ -524,52 +506,46 @@ HF_HUB_ENABLE_HF_TRANSFER=1 huggingface-cli download openai/gpt-oss-120b --local
 
 **Step 3: Prepare training data**
 ```bash
-# Use bundled data (200 problems, pre-tiered):
-ls data/problems.jsonl data/eval_problems.jsonl
-# Or regenerate from your own problem set:
-python data_prep.py --input your_problems.jsonl --output data/problems.jsonl
+# Use bundled goldilocks-filtered data (200 pre-tiered training problems + 5 canary eval problems):
+ls data/problems.jsonl data/eval_problems.jsonl data/reference.csv
+
+# To regenerate from your own Harmony traces, update GOLDEN_V5 / REFERENCE_CSV / OUTPUT_DIR
+# at the top of data_prep.py and run:
+python data_prep.py
 ```
 
 **Step 4: Launch training**
 ```bash
-# Load config profile
+# Load config profile (configs/length_reduction.env for rank-16 or configs/recovery.env for rank-64)
 set -a && source configs/recovery.env && set +a
 
 # Set model path and launch
 MODEL=models/base python train.py
 ```
 
-Training logs to `output/loss_curve.csv` (step, loss, reward, tokens, elapsed). Monitor with:
+Training logs to `output/loss_curve.csv` (`step,loss,reward,tokens,n_valid,elapsed`) and runs inline canary evaluations every `EVAL_EVERY` steps, logging to `output/eval_log.csv`. Monitor with:
 ```bash
 tail -f output/loss_curve.csv
 # Key metrics: reward should hover 0.5–0.8, tokens 10K–20K
 ```
 
-**Step 5: Start vLLM server for evaluation**
-```bash
-# After training completes, start a vLLM server pointing at the merged model
-# (train.py writes the merged model to output/merged/ after the final SYNC_EVERY step)
-python -m vllm.entrypoints.openai.api_server \
-    --model output/merged \
-    --port 8000 \
-    --max-model-len 40960 \
-    --enforce-eager &
-# Wait for server to finish loading (~60–90 seconds)
-```
+**Step 5: Merged weights and standalone evaluation**
+Every `SYNC_EVERY` steps, `train.py:sync_lora_to_vllm()` saves a versioned LoRA adapter to `output/adapter_step_{step:04d}/` and merges attention LoRA deltas on CPU into `<dirname(MODEL)>/grpo-merged` (e.g., `models/grpo-merged` when `MODEL=models/base`), then restarts the rollout vLLM pool while leaving the GPU 0 training LoRA and AdamW state intact.
 
-**Step 6: Evaluate a checkpoint**
+To run standalone evaluation of the merged model (or a saved adapter) on the 10-problem AIMO3 reference set using `harness.py` (which launches vLLM and Jupyter tool sandboxes automatically):
 ```bash
-# After training, adapters are at output/checkpoint-{step}/
-# Merge LoRA into base (done automatically by SYNC_EVERY during training)
-# Eval (note: eval.py is embedded in train.py; invoke the eval entry point directly):
-python train.py --eval-only --url http://localhost:8000/v1 --eval-file data/eval_problems.jsonl
+# Evaluate merged weights on data/reference.csv
+MODEL=models/grpo-merged SKIP_LORA=1 REFERENCE_CSV=data/reference.csv python harness.py
+
+# Or evaluate a saved LoRA checkpoint directly on top of the base model
+MODEL=models/base LORA_PATH=output/checkpoint-20 REFERENCE_CSV=data/reference.csv python harness.py
 ```
 
 **Expected runtimes** (2× RTX PRO 6000 WS):
-- Model download: ~10 minutes (with hf_transfer)
+- Model download: ~10 minutes (with `hf_transfer`)
 - Training (80 steps, rank-64): ~5 hours
 - LoRA merge + vLLM restart: ~90 seconds per sync
-- Full eval (4 problems × 8 samples): ~15 minutes
+- Canary eval (4 problems × 8 samples, automatic every `EVAL_EVERY` steps): ~15 minutes
 
 **Total reproduction time: ~6 hours** from bare instance to trained model.
 
@@ -581,63 +557,134 @@ python train.py --eval-only --url http://localhost:8000/v1 --eval-file data/eval
 | `ALPHA` | 16 | 64 | LoRA scaling factor |
 | `LR` | 2e-5 | 8e-5 | AdamW learning rate |
 | `K` | 8 | 8 | Rollouts per problem |
-| `N_PROBLEMS` | 4 | 10 | Problems per gradient step |
+| `N_PROBLEMS` | 4 | 10 | Rollout concurrency scaling (`workers = K * N_PROBLEMS`) |
 | `MAX_STEPS` | 200 | 200 | Total training steps |
-| `MAX_TOKENS` | 40960 | 40960 | Max sequence length |
-| `SYNC_EVERY` | 10 | 10 | Merge interval |
+| `MAX_TOKENS` / `MAX_SEQ` | 40960 | 40960 | Max sequence length (`train.py` default: 52000) |
+| `SYNC_EVERY` | 10 | 10 | CPU LoRA merge → vLLM reload interval |
 | `SAVE_EVERY` | 25 | 10 | Checkpoint interval |
-| `EVAL_EVERY` | 999 (off) | 10 | Eval interval |
+| `EVAL_EVERY` | 999 (off) | 10 | Inline canary eval interval |
 | `KL_BETA` | 0.0 | 0.0 | KL penalty (off) |
 | `SKIP_SHORT` | 1 | 1 | Skip <4K token problems |
-| `DUAL_VLLM` | 0 | 1 | Use GPU 0 for rollouts |
-| `QUEUE_BEFORE_TRAIN` | N/A | 20 | Samples before GPU 0 trains |
-| Optimizer | AdamW (fp32) | AdamW (fp32) | weight_decay=0 |
-| Gradient checkpointing | On | On | Required for memory |
-| Padding buckets | 4K, 8K, 16K, 32K, 40K | 4K, 8K, 16K, 32K, 40K | Triton autotune shapes |
+| `GPU0_ROLLOUTS` / `DUAL_VLLM` | 0 | 1 | Share GPU 0 for vLLM rollouts between steps |
+| `QUEUE_BEFORE_TRAIN` | N/A | 20 | Rollout queue target |
+| `LENGTH_TARGET_RATIO` | 0.60 | 0.60 | Target length multiplier for >=12K mean traces |
+| Optimizer | AdamW (fp32) | AdamW (fp32) | `weight_decay=0.0` |
+| Gradient checkpointing | On (`use_reentrant=False`) | On (`use_reentrant=False`) | Required for VRAM budget |
+| Padding buckets | 4K, 8K, 16K, 32K, 49K, 52K | 4K, 8K, 16K, 32K, 49K, 52K | Capped by `MAX_SEQ`; limits Triton autotune shapes |
 
 ### B. The Six Bugs in Code
 
-Each bug is shown with the buggy snippet from our early runs and the corrected version. (A separate `docs/bug_fixes.md` file is not present in the current release; the full before/after snippets appear inline in §8 above.)
+Each bug below pairs the failure pattern from early runs with the fix implemented in the released codebase (`train.py`, `kernels/qat_all.py`).
+
+**Bug #1 — Phantom expert gradients (`train.py`)**
+```python
+# Before: expert QAT LoRA params left with requires_grad=True even with EXPERT_LR=0
+patch_mxfp4_model_for_qat(model, rank=RANK, alpha=ALPHA, model_path=MODEL, skip_fake_quant=True)
+
+# After: explicitly freeze all expert QAT parameters so gradients never enter expert STE paths
+patch_mxfp4_model_for_qat(model, rank=RANK, alpha=ALPHA, model_path=MODEL, skip_fake_quant=True)
+for n, p in model.named_parameters():
+    if "qat_" in n:
+        p.requires_grad_(False)
+```
+
+**Bug #2 — Gradient checkpointing & `index_add_` in MoE expert routing (`train.py`, `kernels/qat_all.py`)**
+```python
+# Before: reentrant checkpointing (use_reentrant=True) + mutating shared buffers across
+# non-deterministic CUDA index_add_ recomputation
+
+# After: non-reentrant checkpointing + fresh output allocation per forward + frozen experts
+model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+# Inside kernels/qat_all.py:_make_mxfp4_expert_forward:
+next_states = torch.zeros_like(hidden_states)
+...
+next_states.index_add_(0, gather_indices, dn_out.to(hidden_states.dtype))
+```
+
+**Bug #3 — AdamW default weight decay suppressing LoRA B-norms (`train.py`)**
+```python
+# Before: default weight_decay (0.01 in PyTorch / 0.1 in HF Trainer) decays small LoRA B matrices toward 0
+optimizer = torch.optim.AdamW(trainable_params, lr=LR)
+
+# After: zero weight decay on attention LoRA adapters
+optimizer = torch.optim.AdamW(
+    [p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=0.0
+)
+```
+
+**Bug #4 — 8-bit optimizer quantization error on LoRA states (`train.py`)**
+```python
+# Before: 8-bit quantization noise dominates small (~1e-3) LoRA updates
+optimizer = bnb.optim.AdamW8bit(trainable_params, lr=LR, weight_decay=0.0)
+
+# After: full-precision FP32 AdamW (~0.3 GB state at r=16, ~1.2 GB at r=64)
+optimizer = torch.optim.AdamW(
+    [p for p in model.parameters() if p.requires_grad], lr=LR, weight_decay=0.0
+)
+```
+
+**Bug #5 — SFT overwrites RL-discovered strategies**
+```python
+# Before: token-level cross-entropy on external/gold traces collapses pass@K diversity
+loss = F.cross_entropy(logits.view(-1, vocab), labels.view(-1), ignore_index=-100)
+
+# After: Dr.GRPO advantage-weighted update over on-policy/near-on-policy rollouts (train.py)
+nll_sum = _liger_ce(_lm_head_w, h, labels)
+rollout_loss = torch.clamp(adv_t * nll_sum / MAX_TOKENS, -5.0, 5.0)
+```
+
+**Bug #6 — "Shortest correct trace" advantage selection (`train.py:compute_length_advantages`)**
+```python
+# Before: selecting shortest correct trace (min length) rewards lucky unverified guesses
+exemplar = min(correct_rollouts, key=lambda r: r["tokens"])
+
+# After: anchor length bonus to mean correct length with a hard +1.0 floor for all correct traces
+mean_len = lengths[correct].mean().item()
+target_len = mean_len * LENGTH_TARGET_RATIO if mean_len >= 12000 else mean_len
+proximity = (1.0 - (lengths - target_len).abs() / target_len).clamp(0.0, 1.0)
+correct_mag = 1.0 + 0.3 * proximity  # guaranteed >= +1.0 for every verified-correct trace
+```
 
 ### C. Hyperparameter Tables
 
-Full table of hyperparameters for all 8 training variants. See `configs/` in the repository and §4.4 above.
+Summary of training runs and reward variants appears in §4.4, with runnable environment profiles in `configs/length_reduction.env` (rank-16) and `configs/recovery.env` (rank-64) and full flag reference in Appendix A.1.
 
-### D. Per-Problem Results
+### D. Released Per-Problem Canary & Training Logs
 
-50 × configuration × sample-count matrix. See `results/per_problem.csv`.
+All 8 training runs (`v3`, `v4`, `v5`, `v5lr`, `v7`, `v8`, `v9`, `v10`) are published under `results/`:
+- **`results/eval_log_{ver}.csv`** — per-step, per-problem canary results across the 4 held-out reference problems (`dd7f5e`, `424e18`, `a295e9`, `26de63`), recording `step, id, correct, wrong, none, avg_correct_tok, avg_wrong_tok, elapsed`.
+- **`results/loss_curve_{ver}.csv`** — per-step training telemetry (`step, loss, reward, tokens, n_valid, elapsed`).
+
+*(Competition public and private 50-problem test sets are closed/unreleased by Kaggle, so per-problem results are reported on the published AIMO3 reference set.)*
 
 ### E. Repo Structure
 
 ```
 aimo3-grpo/
-├── README.md                # Reproduction guide + results
-├── train.py                 # GRPO training loop + eval entry point (1533 lines)
-├── harness.py               # Competition inference harness
-├── data_prep.py             # Problem set preparation
+├── README.md                  # Overview, verified results, and quick start
+├── train.py                   # Dr.GRPO training loop + inline canary eval (run_eval)
+├── harness.py                 # Competition inference harness (vLLM + Harmony + Jupyter tool sandbox)
+├── data_prep.py               # Problem set tiering & preparation script
+├── requirements.txt           # Python dependencies
 ├── kernels/
-│   ├── qat_all.py           # MXFP4 QAT + LoRA injection
-│   ├── mxfp4_triton.py      # Triton dequantization kernels
-│   └── flex_attention_gptoss.py  # FlexAttention with sink tokens
+│   ├── flex_attention_gptoss.py  # FlexAttention sliding-window + learned attention-sink
+│   ├── mxfp4_triton.py           # Fused Triton MXFP4 dequantization & fake-quant kernels
+│   └── qat_all.py                # MXFP4 loader, QAT hooks, and hybrid grouped-GEMM forward
 ├── configs/
-│   ├── length_reduction.env # Run 1: rank-16
-│   └── recovery.env         # Run 2: rank-64
+│   ├── length_reduction.env   # Run 1 profile: rank-16, LR=2e-5
+│   └── recovery.env           # Run 2 profile: rank-64, LR=8e-5, dual-vLLM
 ├── data/
-│   ├── problems.jsonl       # 200 training problems
-│   ├── eval_problems.jsonl  # 5 canary eval problems (4 used in training eval loop)
-│   └── reference.csv        # 50-problem reference set
-├── results/                 # Loss curves + eval logs (all 8 variants)
+│   ├── problems.jsonl         # 200 goldilocks-filtered training problems (short/med/long tiers)
+│   ├── eval_problems.jsonl    # 5 canary eval problems (4 used in training eval loop)
+│   └── reference.csv          # 10-problem published AIMO3 reference set
+├── results/                   # Loss curves & canary eval logs for 8 runs (v3, v4, v5, v5lr, v7–v10)
+├── figures/                   # Paper figures + figures/generate_figures.py
 └── docs/
-    └── writeup.md           # This document
+    └── writeup.md             # This document
 ```
 
-*(Note: `eval.py` and `docs/bug_fixes.md` are referenced elsewhere in this document but are not present in the current repo. The bug code snippets are inline in Appendix B above; a standalone eval script was not released separately from `train.py`.)*
-
-### F. Pruning Analysis
-
-REAP score distribution, expert importance heatmaps.
-
-### H. Bibliography
+### F. Bibliography
 
 [1] **GRPO-LEAD**: Li et al., "GRPO-LEAD: Length-Dependent Accuracy Reward for Reinforcement Learning from Verifiable Rewards," arXiv:2504.09696, April 2025. *Introduces exponential decay reward relative to mean correct length. Our work differs by guaranteeing a +1.0 floor for all correct traces.*
 
@@ -671,11 +718,13 @@ REAP score distribution, expert importance heatmaps.
 
 ## Figures
 
+Figures 4, 7, and 8 are checked into `figures/`; Figures 1–5 and 7 can be regenerated from `results/` and published leaderboard counts via `python figures/generate_figures.py`.
+
 1. **Figure 1 — Pass@K curves** — per-attempt success probability vs pass@K at K=8 (§2.3)
 2. **Figure 2 — Learning curves across variants** — loss, mean reward, mean tokens/rollout for all 8 training runs (§4.4)
 3. **Figure 3 — Token-accuracy Pareto frontier** — reward vs tokens scatter across training variants (§4.4)
-4. **Figure 4 — VRAM budget waterfall** — the 93 GB stacking chart (§3.2)
+4. **Figure 4 — VRAM budget waterfall** — the 93 GB stacking chart ([figures/fig4_vram_waterfall.png](../figures/fig4_vram_waterfall.png), §3.2)
 5. **Figure 5 — Eval accuracy over training** — rank-16 canary accuracy by step (§4.5)
 6. **Figure 6 — Submitted model training** — per-step reward and tokens for the 20-step submitted run (§6.3)
-7. **Figure 7 — Private leaderboard distribution** — full competition score histogram + top tier zoom (§6.7)
-8. **Figure 8 — Base model comparison** — teams with public=40 private score distribution (§6.2)
+7. **Figure 7 — Private leaderboard distribution** — full competition score histogram + top tier zoom ([figures/fig7_leaderboard.png](../figures/fig7_leaderboard.png), §6.7)
+8. **Figure 8 — Base model comparison** — teams with public=40 private score distribution ([figures/fig8_base_model_comparison.png](../figures/fig8_base_model_comparison.png), §6.2)

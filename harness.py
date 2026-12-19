@@ -1,80 +1,91 @@
 #!/usr/bin/env python
 # coding: utf-8
-
-# In[ ]:
-
-
-import warnings
-warnings.simplefilter('ignore')
+from __future__ import annotations
 
 import builtins
-if not hasattr(builtins, 'display'):
-    builtins.display = lambda *a, **kw: print(*a)
-
-
-# In[ ]:
-
-
-import os
-import sys
-import subprocess
-
-
-# In[ ]:
-
-
-os.environ['TRANSFORMERS_NO_TF'] = '1'
-os.environ['TRANSFORMERS_NO_FLAX'] = '1'
-os.environ['CUDA_VISIBLE_DEVICES'] = '0'
-os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
-os.environ['TOKENIZERS_PARALLELISM'] = 'false'
-os.environ['TRITON_PTXAS_PATH'] = '/usr/local/cuda/bin/ptxas'
-# TIKTOKEN_ENCODINGS_BASE not needed on VastAI (tiktoken can download online)
-os.environ['PYDEVD_DISABLE_FILE_VALIDATION'] = '1'
-os.environ['TORCH_LOGS'] = '-all'
-os.environ['VLLM_MXFP4_USE_MARLIN'] = '1'
-import sys
-sys.path.insert(0, '/root')
-
-
-# In[ ]:
-
-
-import gc
-import json
-import hashlib
-import asyncio
-import re
-import math
-import time
-import queue
-import threading
 import contextlib
-from typing import Optional
-from jupyter_client import KernelManager
+import gc
+import hashlib
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import warnings
 from collections import Counter, defaultdict
-from concurrent.futures import as_completed, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Optional
 
-import pandas as pd
-import polars as pl
+_display = getattr(builtins, 'display', lambda *a, **kw: print(*a))
 
-from openai import OpenAI
 
-from openai_harmony import (
-    HarmonyEncodingName, 
-    load_harmony_encoding, 
-    SystemContent, 
-    ReasoningEffort, 
-    ToolNamespaceConfig, 
-    Author, 
-    Message, 
-    Role, 
-    TextContent, 
-    Conversation
-)
+def _configure_runtime_env() -> None:
+    """Apply standalone inference environment defaults (only when run as __main__)."""
+    os.environ.setdefault('TRANSFORMERS_NO_TF', '1')
+    os.environ.setdefault('TRANSFORMERS_NO_FLAX', '1')
+    os.environ.setdefault('CUDA_VISIBLE_DEVICES', '0')
+    os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+    os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
+    os.environ.setdefault('TRITON_PTXAS_PATH', '/usr/local/cuda/bin/ptxas')
+    os.environ.setdefault('PYDEVD_DISABLE_FILE_VALIDATION', '1')
+    os.environ.setdefault('TORCH_LOGS', '-all')
+    os.environ.setdefault('VLLM_MXFP4_USE_MARLIN', '1')
 
-from transformers import set_seed
-# kaggle_evaluation not available outside Kaggle — replaced with inline local runner
+
+try:
+    from jupyter_client import KernelManager
+except ImportError:
+    KernelManager = None
+
+try:
+    import pandas as pd
+except ImportError:
+    pd = None
+
+try:
+    import polars as pl
+except ImportError:
+    pl = None
+
+try:
+    from openai import OpenAI
+except ImportError:
+    OpenAI = None
+
+try:
+    from openai_harmony import (
+        HarmonyEncodingName,
+        load_harmony_encoding,
+        SystemContent,
+        ReasoningEffort,
+        ToolNamespaceConfig,
+        Author,
+        Message,
+        Role,
+        TextContent,
+        Conversation,
+    )
+except ImportError:
+    HarmonyEncodingName = None
+    load_harmony_encoding = None
+    SystemContent = None
+    ReasoningEffort = None
+    ToolNamespaceConfig = None
+    Author = None
+    Message = None
+    Role = None
+    TextContent = None
+    Conversation = None
+
+try:
+    from transformers import set_seed
+except ImportError:
+    set_seed = None
+# kaggle_evaluation not available outside Kaggle — loaded only on Kaggle rerun in __main__
 
 JUPYTER_INIT_CODE = """
 import os, sys, warnings, math, itertools, collections, random, functools, fractions, decimal
@@ -210,15 +221,6 @@ class CFG:
     gpu_memory_utilization = 0.96
     temperature = 1.0
     min_p = 0.02
-
-
-# In[ ]:
-
-
-set_seed(CFG.seed)
-
-
-# In[ ]:
 
 
 class AIMO3Template:
@@ -1020,7 +1022,7 @@ class AIMO3Solver:
         )
 
         vote_dataframe = vote_dataframe.round({'Score': 3})
-        display(vote_dataframe)
+        _display(vote_dataframe)
         
         if not scored_answers:
             print('\nFinal Answer: 0\n')
@@ -1115,7 +1117,7 @@ class AIMO3Solver:
             results_dataframe['Entropy'] = results_dataframe['Entropy'].round(3)
             results_dataframe['Answer'] = results_dataframe['Answer'].astype('Int64')
             
-            display(results_dataframe)
+            _display(results_dataframe)
     
         if not valid_answers:
             print('\nResult: 0\n')
@@ -1144,34 +1146,30 @@ class AIMO3Solver:
         return final_answer
     
     def __del__(self):
-    
-        if hasattr(self, 'server_process'):
+
+        if getattr(self, 'server_process', None) is not None:
             self.server_process.terminate()
             self.server_process.wait()
-    
-        if hasattr(self, 'log_file'):
+
+        if getattr(self, 'log_file', None) is not None:
             self.log_file.close()
-    
-        if hasattr(self, 'sandbox_pool'):
+
+        if getattr(self, 'sandbox_pool', None) is not None:
             while not self.sandbox_pool.empty():
                 try:
                     sb = self.sandbox_pool.get_nowait()
                     sb.close()
-    
+
                 except Exception:
                     pass
 
 
-# In[ ]:
-
-
-solver = AIMO3Solver(CFG)
-
-
-# In[ ]:
+solver: Optional[AIMO3Solver] = None
 
 
 def predict(id_: pl.DataFrame, question: pl.DataFrame, answer: Optional[pl.DataFrame] = None) -> pl.DataFrame:
+    if solver is None:
+        raise RuntimeError('solver is not initialized; run harness.py as __main__ or initialize solver first.')
     id_value = id_.item(0)
     question_text = question.item(0)
     gt = answer.item(0) if answer is not None else None
@@ -1216,6 +1214,8 @@ def predict(id_: pl.DataFrame, question: pl.DataFrame, answer: Optional[pl.DataF
 
 
 def _print_summary():
+    if solver is None:
+        return
     log = solver.results_log
     if not log:
         return
@@ -1231,9 +1231,6 @@ def _print_summary():
     print(f'| {"ID":>8} | {"Time":>6} | {"Tokens":>7} | {"Avg/Att":>7} | {"C/W/N":>7} | {"Answer":>7} | {"GT":>7} | {"Status":>6} |')
     print(f'|{"-"*10}|{"-"*8}|{"-"*9}|{"-"*9}|{"-"*9}|{"-"*9}|{"-"*9}|{"-"*8}|')
 
-    # CSV output
-    print(f'\n--- CSV (step,id,correct,wrong,none,tokens,avg_per_attempt,elapsed) ---')
-    print(f'step,id,correct,wrong,none,tokens,avg_per_attempt,elapsed')
     for r in log:
         gt_str = str(r['gt']) if r['gt'] is not None else '?'
         n_attempts = r['correct_votes'] + r['incorrect_votes'] + r['none_votes']
@@ -1250,30 +1247,32 @@ def _print_summary():
     print()
 
 
-inference_server = kaggle_evaluation.aimo_3_inference_server.AIMO3InferenceServer(predict)
-
-if os.getenv('KAGGLE_IS_COMPETITION_RERUN'):
-    inference_server.serve()
-else:
-    inference_server.run_local_gateway(
-        ('/kaggle/input/ai-mathematical-olympiad-progress-prize-3/reference.csv',)
-    )
-    _print_summary()
-
-
-# --- Local runner (replaces kaggle_evaluation.AIMO3InferenceServer) ---
 if __name__ == '__main__':
-    import csv as csv_mod
+    warnings.simplefilter('ignore')
+    _configure_runtime_env()
+    if set_seed is not None:
+        set_seed(CFG.seed)
 
-    ref_path = os.environ.get('REFERENCE_CSV', 'data/reference.csv')
-    problems = list(csv_mod.DictReader(open(ref_path)))
-    print(f'Reference CSV: {len(problems)} problems')
-    for row in problems:
-        pred = predict(
-            pl.Series('id', [row['id']]),
-            pl.Series('question', [row['problem']]),
-            pl.Series('answer', [int(row['answer'])]) if row.get('answer') else None,
-        )
-        print(f'  -> {row["id"][:8]}: predicted {pred["answer"].item(0)}')
-    _print_summary()
+    solver = AIMO3Solver(CFG)
+
+    if os.getenv('KAGGLE_IS_COMPETITION_RERUN'):
+        import kaggle_evaluation.aimo_3_inference_server
+
+        inference_server = kaggle_evaluation.aimo_3_inference_server.AIMO3InferenceServer(predict)
+        inference_server.serve()
+    else:
+        import csv as csv_mod
+
+        ref_path = os.environ.get('REFERENCE_CSV', 'data/reference.csv')
+        with open(ref_path) as f:
+            problems = list(csv_mod.DictReader(f))
+        print(f'Reference CSV: {len(problems)} problems')
+        for row in problems:
+            pred = predict(
+                pl.Series('id', [row['id']]),
+                pl.Series('question', [row['problem']]),
+                pl.Series('answer', [int(row['answer'])]) if row.get('answer') else None,
+            )
+            print(f'  -> {row["id"][:8]}: predicted {pred["answer"].item(0)}')
+        _print_summary()
 

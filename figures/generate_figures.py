@@ -87,7 +87,7 @@ def fig2_learning_curves(curves):
     for ax in [ax1, ax2, ax3]:
         ax.legend(fontsize=7)
         ax.grid(True, alpha=0.3)
-    fig.suptitle('Training metrics across 9 GRPO variants', fontsize=13)
+    fig.suptitle(f'Training metrics across {len(curves)} GRPO variants', fontsize=13)
     fig.tight_layout()
     fig.savefig(OUTDIR / 'fig2_learning_curves.png')
     plt.close()
@@ -189,15 +189,21 @@ def fig5_eval_progression(logs):
 
 def fig6_submitted_model_training():
     """Training reward and tokens for the submitted model (v3, 20 steps)."""
-    submitted_csv = Path.home() / "Downloads" / "loss_curve.csv"
+    import os
+    sub_env = os.environ.get("SUBMITTED_LOSS_CSV")
+    submitted_csv = Path(sub_env) if sub_env else (Path.home() / "Downloads" / "loss_curve.csv")
     if not submitted_csv.exists():
         print("  SKIP fig6 (no submitted model loss_curve.csv)")
         return
 
     rows = []
-    with open(submitted_csv) as f:
-        for r in csv.DictReader(f):
-            rows.append(r)
+    try:
+        with open(submitted_csv) as f:
+            for r in csv.DictReader(f):
+                rows.append(r)
+    except OSError:
+        print("  SKIP fig6 (cannot read submitted model loss_curve.csv)")
+        return
 
     # Split into runs at restarts
     runs = []
@@ -249,31 +255,46 @@ def fig6_submitted_model_training():
 
 def fig7_leaderboard_distribution():
     """Private leaderboard score distribution with Seth highlighted."""
-    lb_csv = Path.home() / "Downloads" / "AIM03-2026-history - leaderboard.csv"
-    if not lb_csv.exists():
-        print("  SKIP fig7 (no leaderboard CSV)")
-        return
+    import os
+    lb_env = os.environ.get("LEADERBOARD_CSV")
+    lb_csv = Path(lb_env) if lb_env else (Path.home() / "Downloads" / "AIM03-2026-history - leaderboard.csv")
 
     scores = []
-    with open(lb_csv) as f:
-        for r in csv.DictReader(f):
-            ps = r.get('private_score', '')
-            if ps:
-                try:
-                    scores.append(float(ps))
-                except:
-                    pass
+    if lb_csv.exists():
+        try:
+            with open(lb_csv) as f:
+                for r in csv.DictReader(f):
+                    ps = r.get('private_score', '')
+                    if ps:
+                        try:
+                            scores.append(float(ps))
+                        except ValueError:
+                            pass
+        except OSError:
+            scores = []
+    if not scores:
+        # Published private leaderboard bin counts (n=3,451 scored teams; exact >=40.0 counts from writeup §6.7)
+        published_bins = {
+            0.0: 549, 15.0: 261,
+            31.0: 3, 32.0: 3, 32.5: 5, 33.0: 4, 33.5: 13, 34.0: 7, 34.5: 9,
+            35.0: 8, 35.5: 9, 36.0: 20, 36.5: 20, 37.0: 41, 37.5: 38,
+            38.0: 69, 38.5: 111, 39.0: 150, 39.5: 205,
+            40.0: 267, 40.5: 371, 41.0: 389, 41.5: 375, 42.0: 274,
+            42.5: 147, 43.0: 72, 43.5: 27, 44.0: 4,
+        }
+        for score_val, count in published_bins.items():
+            scores.extend([score_val] * count)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
 
     # Left: full distribution histogram
     bins = [x * 0.5 for x in range(0, 90)]
     ax1.hist(scores, bins=bins, color='#3498db', alpha=0.7, edgecolor='white')
-    ax1.axvline(x=43.5, color='#e74c3c', linewidth=3, label='2bit Hacks: 43.5 (27th)')
+    ax1.axvline(x=43.5, color='#e74c3c', linewidth=3, label='2bit Hacks: 43.5 (26th)')
     ax1.axvline(x=40.0, color='#95a5a6', linewidth=2, linestyle='--', label='Median: 40.0')
     ax1.set_xlabel('Private Score')
     ax1.set_ylabel('Number of Teams')
-    ax1.set_title(f'Private Leaderboard Distribution (n={len(scores)})')
+    ax1.set_title(f'Private Leaderboard Distribution (n={len(scores):,} scored / 4,138 total)')
     ax1.legend()
     ax1.set_xlim(30, 45)
 
@@ -292,9 +313,10 @@ def fig7_leaderboard_distribution():
     ax2.set_xlim(39.5, 44.5)
 
     # Annotate Seth
-    ax2.annotate('2bit Hacks\n(27th place)', xy=(43.5, score_counts[43.5]),
-                 xytext=(43.7, score_counts[43.5] + 40),
-                 arrowprops=dict(arrowstyle='->', color='#e74c3c'),
+    ax2.annotate('2bit Hacks\n(26th place,\ntop 0.63%)', xy=(43.5, score_counts[43.5] + 12),
+                 xytext=(43.5, score_counts[43.5] + 78),
+                 ha='center',
+                 arrowprops=dict(arrowstyle='->', color='#e74c3c', lw=1.5),
                  fontsize=9, color='#e74c3c', fontweight='bold')
 
     fig.suptitle('AIMO3 Competition: Private Leaderboard', fontsize=13)
@@ -306,19 +328,28 @@ def fig7_leaderboard_distribution():
 
 def fig8_base_model_comparison():
     """Teams with public=40 (base model harness): private score distribution vs Seth."""
-    lb_csv = Path.home() / "Downloads" / "AIM03-2026-history - leaderboard.csv"
+    import os
+    lb_env = os.environ.get("LEADERBOARD_CSV")
+    lb_csv = Path(lb_env) if lb_env else (Path.home() / "Downloads" / "AIM03-2026-history - leaderboard.csv")
     if not lb_csv.exists():
         print("  SKIP fig8 (no leaderboard CSV)")
         return
 
     pub40_private = []
-    with open(lb_csv) as f:
-        for r in csv.DictReader(f):
-            if r['public_score'] == '40' and r.get('private_score'):
-                try:
-                    pub40_private.append(float(r['private_score']))
-                except:
-                    pass
+    try:
+        with open(lb_csv) as f:
+            for r in csv.DictReader(f):
+                if r['public_score'] == '40' and r.get('private_score'):
+                    try:
+                        pub40_private.append(float(r['private_score']))
+                    except ValueError:
+                        pass
+    except OSError:
+        print("  SKIP fig8 (cannot read leaderboard CSV)")
+        return
+    if not pub40_private:
+        print("  SKIP fig8 (no public=40 rows)")
+        return
 
     fig, ax = plt.subplots(figsize=(8, 5))
     score_counts = Counter(pub40_private)

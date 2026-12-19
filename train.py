@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Dr.GRPO v5 — pure accuracy, difficulty-weighted (v4 base + new advantages).
+"""Dr.GRPO training loop — floor-guaranteed accuracy + length-proximity shaping, difficulty-weighted.
 
 Pipeline: rollouts stream into a queue as they finish,
           training processes bucketed micro-batches on GPU 0.
 
-GPU 0: MXFP4 training model + attention LoRA (training only)
-GPUs 1-3: vLLM servers for rollouts (3 servers, round-robin samples)
+GPU 0: MXFP4 training model + attention LoRA (optionally shares vLLM rollouts via GPU0_ROLLOUTS/DUAL_VLLM)
+GPUs 1-N: vLLM servers for continuous rollouts
 """
 
 # Fix transformers >=4.56
@@ -98,10 +98,10 @@ MIN_CORRECT = int(os.environ.get("MIN_CORRECT", "1"))  # skip if < this correct
 MAX_CORRECT = int(os.environ.get("MAX_CORRECT", "7"))  # skip if > this correct
 NUM_VLLM_GPUS = int(os.environ.get("NUM_VLLM_GPUS", "1"))  # GPUs 1..N for vLLM rollouts
 VLLM_BASE_PORT = 8001  # ports 8001, 8002, ...
-GPU0_ROLLOUTS = int(os.environ.get("GPU0_ROLLOUTS", "1"))  # Also run vLLM on GPU 0 during rollout phase
+GPU0_ROLLOUTS = int(os.environ.get("GPU0_ROLLOUTS", os.environ.get("DUAL_VLLM", "1")))  # Also run vLLM on GPU 0 during rollout phase (alias: DUAL_VLLM)
 GPU0_PORT = 8000  # port for GPU 0 vLLM (killed before training forward pass)
 
-# Length buckets for padding — limits Triton autotune to 4 shapes
+# Length buckets for padding — limits Triton autotune to fixed kernel shapes
 BUCKETS = [4096, 8192, 16384, 32768, 49152, 52000]
 
 def bucket_len(seq_len):
@@ -474,14 +474,17 @@ class GRPOSolver(AIMO3Solver):
 # Correctness-first advantages — length is a tiebreaker within each category
 # ═══════════════════════════════════════════════════════════════════════════════
 
-LENGTH_TARGET_RATIO = float(os.environ.get("LENGTH_TARGET_RATIO", "0.80"))
+LENGTH_TARGET_RATIO = float(os.environ.get("LENGTH_TARGET_RATIO", "0.60"))
 
 def compute_length_advantages(rewards, lengths, has_answers, baseline_len=None, n_correct=None, n_total=None):
-    """v5 length-shaped: accuracy + proximity to LENGTH_TARGET_RATIO × mean correct length.
+    """Floor-guaranteed accuracy + proximity to target length, difficulty-weighted.
 
-    Target = 0.80 × mean correct length (compresses token usage by 20%).
+    For long problems (mean correct length >= 12K tokens), target_len = LENGTH_TARGET_RATIO × mean_len
+    (default 0.60); shorter problems use target_len = mean_len (no compression below 12K).
+    Floor guarantee: verified-correct traces always receive advantage >= +1.0 * diff_weight.
+
     Correct + at target length  → +1.3 * diff_weight  (bonus +0.3)
-    Correct + far from target   → +1.0 * diff_weight  (no bonus, still positive)
+    Correct + far from target   → +1.0 * diff_weight  (floor guarantee, never negative)
     Wrong + at target length    → -1.0 * diff_weight  (baseline penalty)
     Wrong + far from target     → -1.3 * diff_weight  (extra -0.3)
     Unfinished                  → -0.5                (fixed)
@@ -500,16 +503,16 @@ def compute_length_advantages(rewards, lengths, has_answers, baseline_len=None, 
     difficulty = n_correct / max(n_total, 1)
     diff_weight = 2.0 - difficulty
 
-    # Target = LENGTH_TARGET_RATIO × mean correct length (encourages compression)
+    # Baseline mean length (from correct traces when available)
     if correct.sum() > 0:
         mean_len = lengths[correct].mean().item()
     elif has_answers.sum() > 0:
         mean_len = lengths[has_answers].mean().item()
     else:
         mean_len = lengths.mean().item()
-    # Length compression: 0.60× for traces >= 12K, no compression below
+    # Apply LENGTH_TARGET_RATIO compression for long traces (>= 12K tokens), none below
     if mean_len >= 12000:
-        target_len = mean_len * 0.60
+        target_len = mean_len * LENGTH_TARGET_RATIO
     else:
         target_len = mean_len
 
@@ -531,36 +534,6 @@ def compute_length_advantages(rewards, lengths, has_answers, baseline_len=None, 
         adv[unfinished] = -0.5  # fixed, no length modulation, no difficulty weighting
 
     return adv
-
-
-def select_diverse(rollouts, max_n=4):
-    """Select most informative subset from K rollouts for maximum gradient contrast.
-
-    Picks: shortest correct, longest correct, shortest wrong, longest unfinished.
-    Cuts forward pass cost while maximizing information per gradient.
-    """
-    correct = sorted([r for r in rollouts if r.get('correct')], key=lambda r: r['tokens'])
-    wrong = sorted([r for r in rollouts if r.get('has_answer') and not r.get('correct')],
-                   key=lambda r: r['tokens'])
-    unfinished = sorted([r for r in rollouts if not r.get('has_answer')],
-                        key=lambda r: r['tokens'], reverse=True)
-
-    selected = []
-    if correct:
-        selected.append(correct[0])        # shortest correct
-    if len(correct) > 1:
-        selected.append(correct[-1])       # longest correct
-    if wrong:
-        selected.append(wrong[0])          # shortest wrong
-    if unfinished:
-        selected.append(unfinished[0])     # longest unfinished
-
-    # Pad from remaining correct if needed
-    remaining = [r for r in correct if r not in selected]
-    while len(selected) < min(max_n, len(rollouts)) and remaining:
-        selected.append(remaining.pop(0))
-
-    return selected
 
 
 def forward_pass_loss(model, conv_ids_list, advantages, max_seq=MAX_SEQ):
@@ -857,16 +830,6 @@ def sync_lora_to_vllm(model, tokenizer, solver, step=0):
             save_file(tensors, os.path.join(merged_dir, os.path.basename(shard_path)))
         del tensors
 
-    # Ensure config reflects pruned expert count
-    cfg_path = os.path.join(merged_dir, "config.json")
-    if os.path.exists(cfg_path):
-        import json as _json
-        cfg = _json.load(open(cfg_path))
-        if cfg.get("num_local_experts", 128) != 100:
-            cfg["num_local_experts"] = 100
-            _json.dump(cfg, open(cfg_path, "w"), indent=2)
-            print(f"[SYNC] Fixed config: num_local_experts=100")
-
     # 3. Restart all vLLM servers with merged model
     launch_vllm_multi(merged_dir)
     print(f"[SYNC] All vLLM servers restarted with merged LoRA in {time.time()-t0:.0f}s")
@@ -1023,8 +986,8 @@ def run_eval(solver, step):
 
 def main():
     print("=" * 60)
-    print(f"Dr.GRPO v5 | pure accuracy, difficulty-weighted, no length signal")
-    print(f"  model={MODEL} rank={RANK} lr={LR} k={K} steps={MAX_STEPS}")
+    print(f"Dr.GRPO | floor-guaranteed (>=+1.0) + length-proximity (ratio={LENGTH_TARGET_RATIO}), difficulty-weighted")
+    print(f"  model={MODEL} rank={RANK} lr={LR} k={K} steps={MAX_STEPS} gpu0_rollouts={GPU0_ROLLOUTS}")
     print(f"  skip_short={SKIP_SHORT} min_correct={MIN_CORRECT} max_correct={MAX_CORRECT}")
     print("=" * 60)
 
@@ -1106,7 +1069,7 @@ def main():
     random.shuffle(problems_flat)  # random mix of difficulties
     n_hard = sum(1 for p in problems_flat if _parse_signal(p) < 0.5)
     n_easy = len(problems_flat) - n_hard
-    print(f"  Sorted by signal (hardest first): {n_hard} hard (<0.5), {n_easy} easy (>=0.5)")
+    print(f"  Shuffled difficulty mix: {n_hard} hard (<0.5), {n_easy} easy (>=0.5)")
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     csv_path = os.path.join(OUTPUT_DIR, "loss_curve.csv")
